@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-11-15 — Long-audio STT chunking
+
+- Inbound voice/audio longer than `CHUNK_SECONDS` is split with ffmpeg and transcribed in parallel (`STT_CONCURRENCY`)
+- Progress message while chunking; STT client timeout raised for long jobs
+- `CHUNK_SECONDS` / `STT_CONCURRENCY` in `.env` (defaults `60` / `3`)
+
 ## 2026-11-12 — `/status` health check
 
 - `/status` pings STT, Chat, TTS (`/models`) and DuckDuckGo HTML

@@ -8,6 +8,7 @@ It runs a local STT → LLM → TTS loop over OpenAI-compatible HTTP APIs, with 
 
 - Accepts Telegram **voice**, **audio**, **video notes**, or plain **text**
 - Transcribes speech (local STT), generates a reply (local chat model), speaks it back (local TTS)
+- Long recordings are **split into chunks** and transcribed in parallel (so a 10‑minute voice note still works)
 - Keeps short per-user conversation memory in process memory (`/reset` clears it)
 - Optional **DuckDuckGo** web search (tool calling + `/разберись` / `/search`)
 - Optional allowlist by Telegram user id / username
@@ -16,7 +17,7 @@ It runs a local STT → LLM → TTS loop over OpenAI-compatible HTTP APIs, with 
 ## Requirements
 
 - Python 3.11+
-- [ffmpeg](https://ffmpeg.org/) on `PATH` (Ogg/Opus ↔ WAV)
+- [ffmpeg](https://ffmpeg.org/) and **ffprobe** on `PATH` (Ogg/Opus ↔ WAV, duration + chunking)
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - Local (or remote) OpenAI-compatible endpoints for:
   - **STT** — `POST /v1/audio/transcriptions` (WAV in)
@@ -57,6 +58,8 @@ See `.env.example`. Important knobs:
 | `STT_BASE_URL` / `CHAT_BASE_URL` / `TTS_BASE_URL` | OpenAI-compatible base URLs |
 | `STT_MODEL` / `CHAT_MODEL` / `TTS_MODEL` | Model ids your servers expect |
 | `TTS_VOICE` / `TTS_LANGUAGE` | Voice id + language hint for TTS |
+| `CHUNK_SECONDS` | Segment length for long inbound audio (default `60`) |
+| `STT_CONCURRENCY` | Parallel chunk transcriptions (default `3`) |
 | `SEARCH_MAX_RESULTS` | Hits fed back from DuckDuckGo |
 
 Persona and voice style live in `system_prompt.txt` and `voice_prompt.txt`.
@@ -86,6 +89,7 @@ vocal_minority/
 ## Notes
 
 - History is **in-memory only** — lost on restart.
+- Audio longer than `CHUNK_SECONDS` is segmented on disk and transcribed with bounded concurrency; progress updates appear in chat while that runs.
 - Search scrapes DuckDuckGo’s HTML endpoint (no API key). If DDG challenges the client, a Wikipedia fallback is used.
 - Keep a **single** bot process per token; Telegram rejects concurrent `getUpdates` polling.
 

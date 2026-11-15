@@ -71,10 +71,13 @@ TTS_MODEL = os.environ.get("TTS_MODEL", "")
 TTS_VOICE = os.environ.get("TTS_VOICE", "").strip().lower()
 TTS_LANGUAGE = os.environ.get("TTS_LANGUAGE", "").strip()
 SEARCH_MAX_RESULTS = int(os.environ.get("SEARCH_MAX_RESULTS", "5") or "5")
+# 60s: fewer STT round-trips than 30s, still small enough for local ASR
+CHUNK_SECONDS = int(os.environ.get("CHUNK_SECONDS", "60") or "60")
+STT_CONCURRENCY = max(1, int(os.environ.get("STT_CONCURRENCY", "3") or "3"))
 SEARCH_TOOL_ROUNDS = 2
 
 # openai client requires a key string even when the local server ignores it
-stt = AsyncOpenAI(api_key="local", base_url=STT_BASE_URL)
+stt = AsyncOpenAI(api_key="local", base_url=STT_BASE_URL, timeout=300.0)
 chat = AsyncOpenAI(api_key="local", base_url=CHAT_BASE_URL)
 tts = AsyncOpenAI(api_key="local", base_url=TTS_BASE_URL)
 histories: dict[int, deque[dict[str, str]]] = defaultdict(lambda: deque(maxlen=HISTORY_LIMIT))
@@ -189,15 +192,115 @@ async def to_wav(src: Path) -> Path:
     return wav_path
 
 
-async def transcribe(path: Path) -> str:
-    wav_path = path if path.suffix.lower() == ".wav" else await to_wav(path)
+async def wav_duration(path: Path) -> float:
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+        str(path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe failed: {err.decode(errors='replace')[:400]}")
+    try:
+        return float(out.decode().strip())
+    except ValueError as exc:
+        raise RuntimeError(f"ffprobe bad duration: {out!r}") from exc
+
+
+async def split_wav(wav_path: Path, chunk_dir: Path, seconds: int) -> list[Path]:
+    """Split into ~seconds-long WAV chunks (last one may be shorter)."""
+    pattern = chunk_dir / "chunk_%03d.wav"
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(wav_path),
+        "-f",
+        "segment",
+        "-segment_time",
+        str(seconds),
+        "-reset_timestamps",
+        "1",
+        "-c",
+        "copy",
+        str(pattern),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await proc.communicate()
+    chunks = sorted(chunk_dir.glob("chunk_*.wav"))
+    if proc.returncode != 0 or not chunks:
+        raise RuntimeError(f"ffmpeg segment failed: {err.decode(errors='replace')[:400]}")
+    return chunks
+
+
+async def transcribe_wav(path: Path) -> str:
     # Pass an explicit filename so the multipart part is recognized as audio/wav
-    with wav_path.open("rb") as audio:
+    with path.open("rb") as audio:
         result = await stt.audio.transcriptions.create(
             model=STT_MODEL,
             file=("audio.wav", audio, "audio/wav"),
         )
     return (result.text or "").strip()
+
+
+async def transcribe(path: Path, progress: Message | None = None) -> str:
+    """Transcribe audio; long clips are split and transcribed in parallel."""
+    wav_path = path if path.suffix.lower() == ".wav" else await to_wav(path)
+    duration = await wav_duration(wav_path)
+
+    if duration <= CHUNK_SECONDS + 0.5:
+        return await transcribe_wav(wav_path)
+
+    chunk_dir = wav_path.parent / "chunks"
+    chunk_dir.mkdir(exist_ok=True)
+    chunks = await split_wav(wav_path, chunk_dir, CHUNK_SECONDS)
+    log.info(
+        "chunking %.1fs audio into %d x %ds (concurrency=%d)",
+        duration,
+        len(chunks),
+        CHUNK_SECONDS,
+        STT_CONCURRENCY,
+    )
+
+    if progress is not None:
+        try:
+            await progress.edit_text(f"Транскрибирование 0/{len(chunks)} фрагментов…")
+        except Exception:
+            pass
+
+    sem = asyncio.Semaphore(STT_CONCURRENCY)
+    done = 0
+    lock = asyncio.Lock()
+
+    async def one(index: int, chunk: Path) -> tuple[int, str]:
+        nonlocal done
+        async with sem:
+            text = await transcribe_wav(chunk)
+        async with lock:
+            done += 1
+            if progress is not None:
+                try:
+                    await progress.edit_text(
+                        f"Транскрибирование {done}/{len(chunks)} фрагментов…"
+                    )
+                except Exception:
+                    pass
+        return index, text
+
+    parts = await asyncio.gather(*(one(i, c) for i, c in enumerate(chunks)))
+    parts.sort(key=lambda x: x[0])
+    return " ".join(t for _, t in parts if t).strip()
 
 
 def _run_search(query: str) -> str:
@@ -490,11 +593,24 @@ def build_dispatcher() -> Dispatcher:
 
         stop = asyncio.Event()
         ticker = asyncio.create_task(keep_recording(message.bot, message.chat.id, stop))
+        progress: Message | None = None
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "in.ogg"
                 await message.bot.download_file(tg_file.file_path, destination=path)
-                user_text = await transcribe(path)
+                wav_path = await to_wav(path)
+                duration = await wav_duration(wav_path)
+                if duration > CHUNK_SECONDS + 0.5:
+                    progress = await message.answer(
+                        f"Got {duration / 60:.1f} min — splitting into ~{CHUNK_SECONDS}s chunks…"
+                    )
+                user_text = await transcribe(wav_path, progress=progress)
+
+            if progress is not None:
+                try:
+                    await progress.delete()
+                except Exception:
+                    pass
 
             if not user_text:
                 await message.answer("Couldn't hear anything clear — send another?")
@@ -507,6 +623,14 @@ def build_dispatcher() -> Dispatcher:
             await reply_with_voice(message, reply)
         except Exception:
             log.exception("audio turn failed")
+            if progress is not None:
+                try:
+                    await progress.edit_text(
+                        "Something glitched on my side — say that again?"
+                    )
+                    return
+                except Exception:
+                    pass
             await message.answer("Something glitched on my side — say that again?")
         finally:
             stop.set()
@@ -546,7 +670,14 @@ async def main() -> None:
             ALLOWED_TELEGRAM_IDS or "-",
             ALLOWED_TELEGRAM_USERNAMES or "-",
         )
-    log.info("vocal_minority starting (stt=%s chat=%s tts=%s)", STT_BASE_URL, CHAT_BASE_URL, TTS_BASE_URL)
+    log.info(
+        "vocal_minority starting (stt=%s chat=%s tts=%s chunk=%ds concurrency=%d)",
+        STT_BASE_URL,
+        CHAT_BASE_URL,
+        TTS_BASE_URL,
+        CHUNK_SECONDS,
+        STT_CONCURRENCY,
+    )
     await dp.start_polling(bot)
 
 
