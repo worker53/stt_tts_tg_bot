@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Kill only the bot.py process whose cwd is this project directory.
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+for p in $(pgrep -f 'python bot.py'); do
+  cwd=$(readlink -f /proc/$p/cwd 2>/dev/null)
+  [ "$cwd" = "$ROOT" ] && kill -9 $p
+done
+sleep 1
+pgrep -af 'python bot.py' | while read -r line; do
+  pid=${line%% *}
+  cwd=$(readlink -f /proc/$pid/cwd 2>/dev/null)
+  [ "$cwd" = "$ROOT" ] && echo "still running: $line"
+done
+echo done

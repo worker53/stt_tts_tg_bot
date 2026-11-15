@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Restart the bot for this project directory (uses ./.venv).
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+for p in $(pgrep -f 'python bot.py'); do
+  cwd=$(readlink -f /proc/$p/cwd 2>/dev/null)
+  [ "$cwd" = "$ROOT" ] && kill -9 $p
+done
+sleep 1
+cd "$ROOT" && nohup .venv/bin/python bot.py >> /tmp/vocal_minority.log 2>&1 &
+sleep 1
+pgrep -af 'python bot.py' | while read -r line; do
+  pid=${line%% *}
+  cwd=$(readlink -f /proc/$pid/cwd 2>/dev/null)
+  [ "$cwd" = "$ROOT" ] && echo "$line"
+done
