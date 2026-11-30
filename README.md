@@ -1,6 +1,6 @@
-# vocal_minority
+# stt-tts-tg-bot
 
-Telegram voice chat bot: send a voice note or text, get a spoken reply back.
+Telegram **STT → chat → TTS** bot: send a voice note or text, get a spoken reply back.
 
 It runs a local STT → LLM → TTS loop over OpenAI-compatible HTTP APIs, with optional web search when the model needs fresh facts.
 
@@ -76,7 +76,7 @@ Persona and voice style live in `system_prompt.txt` and `voice_prompt.txt`.
 ## Layout
 
 ```
-vocal_minority/
+stt-tts-tg-bot/
   bot.py              # Telegram bot + pipeline
   search.py           # DuckDuckGo HTML search (+ Wikipedia fallback)
   system_prompt.txt   # LLM persona
